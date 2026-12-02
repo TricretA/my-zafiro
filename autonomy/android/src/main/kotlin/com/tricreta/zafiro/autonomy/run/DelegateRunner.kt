@@ -133,15 +133,27 @@ class DelegateRunner(
                     launch { agent.tokenUsage.collect { tracker.setTokens(it.billable) } }
                 }
                 try {
-                    agent.updateDraft { Draft(text = prompt) }
-                    var tries = 0
-                    while (agent.stream() == TurnStart.Busy && tries++ < 40) delay(50)
-                    val ended = withTimeoutOrNull(MAX_MS + 60_000) {
-                        agent.status.first { it.isRunning || (it is AgentState.Idle && it.lastOutcome != null) }
-                        agent.status.first { !it.isRunning }
-                        true
+                    var nextPrompt = prompt
+                    var nudges = 0
+                    while (true) {
+                        agent.updateDraft { Draft(text = nextPrompt) }
+                        var tries = 0
+                        while (agent.stream() == TurnStart.Busy && tries++ < 40) delay(50)
+                        val ended = withTimeoutOrNull(MAX_MS + 60_000) {
+                            agent.status.first { it.isRunning || (it is AgentState.Idle && it.lastOutcome != null) }
+                            agent.status.first { !it.isRunning }
+                            true
+                        }
+                        if (ended == null) { breach = breach ?: Breach.DURATION; agent.stop(); break }
+                        if (breach != null) break
+                        // A reply with no STATUS line is not "done": ask it to continue or confirm, a few times.
+                        val t = agent.conversation.value.turns.lastOrNull()
+                        val last = t?.blocks?.filterIsInstance<TurnBlock.Text>()?.lastOrNull()?.text.orEmpty()
+                        val failed = t?.blocks?.filterIsInstance<TurnBlock.Failure>()?.isNotEmpty() == true
+                        if (failed || nudges >= MAX_NUDGES || StatusProtocol.parse(last).kind != com.tricreta.zafiro.autonomy.core.StatusKind.MISSING) break
+                        nudges++
+                        nextPrompt = com.tricreta.zafiro.autonomy.core.Continuation.CONTINUE_PROMPT + " " + StatusProtocol.INSTRUCTION
                     }
-                    if (ended == null) { breach = breach ?: Breach.DURATION; agent.stop() }
                 } finally {
                     watchdog.cancel(); meters.cancel()
                 }
@@ -170,6 +182,7 @@ class DelegateRunner(
         const val LOG_TAG = "AutonomyDelegate"
         const val MAX_CONCURRENT = 8
         const val MAX_STEPS = 60
+        const val MAX_NUDGES = 6
         const val MAX_MS = 15 * 60_000L
         const val MAX_TOKENS = 400_000L
         const val SCREEN_WAIT_MS = 10 * 60_000L

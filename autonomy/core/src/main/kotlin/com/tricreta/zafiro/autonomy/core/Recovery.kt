@@ -77,7 +77,40 @@ data class RecoveryConfig(
     val successCriteria: String = "",
     val baseBackoffMs: Long = 20_000,
     val maxBackoffMs: Long = 5 * 60_000,
+    /** How many times a reply with no STATUS line is answered with "continue, or confirm you are done" before giving up. */
+    val nudges: Int = 25,
 )
+
+/** The "keep going" prompt and the rule for chats: a model that ends its turn on an intention ("Open the profile tab.") has not finished. */
+object Continuation {
+    const val CONTINUE_PROMPT: String =
+        "Continue the task now. If something is still left, do the next step immediately with a tool call: do not describe it, do it. " +
+            "Only when every part of the job is finished and checked, reply with the final report."
+
+    private val intent = Regex(
+        """(?is)(^|[.!?\n])\s*(open|tap|click|press|scroll|swipe|go to|go back|navigate|type|enter|select|wait|next|now|then|let me|let's|i('| wi)ll|i am going to|i'm going to|going to|checking|opening|trying|looking)\b[^.!?\n]{0,140}[.!:…]?\s*$""",
+    )
+
+    /** True when the text is empty, ends with a colon/ellipsis, or its last sentence is a short statement of the next action. */
+    fun looksUnfinished(text: String?): Boolean {
+        val t = text?.trim().orEmpty()
+        if (t.isEmpty()) return true
+        if (t.endsWith(":") || t.endsWith("...") || t.endsWith("…")) return true
+        if (t.endsWith("?")) return false
+        if (intent.containsMatchIn(t.takeLast(220))) return true
+        // A very short closing line that reports no result ("Back arrow, then Me tab.") is a step narration, not a report.
+        return t.length <= 120 && !completion.containsMatchIn(t)
+    }
+
+    private val completion = Regex("(?i)\\b(done|finished|complete|completed|posted|sent|published|saved|created|here is|here are|here's|summary|result|results|all set|ready|failed|cannot|can't|unable)\\b")
+
+    /** Chat rule: only agentic turns (tools were used), unfinished-looking text, no status verdict, and under the cap. */
+    fun chatShouldContinue(text: String?, usedTools: Boolean, autoCount: Int, maxAuto: Int = 15): Boolean {
+        if (!usedTools || autoCount >= maxAuto) return false
+        if (StatusProtocol.parse(text).kind != StatusKind.MISSING) return false
+        return looksUnfinished(text)
+    }
+}
 
 /**
  * Decides what happens after each agent turn: finish, continue after a failure, or verify the outcome.
@@ -87,6 +120,9 @@ class RecoveryPlanner(private val cfg: RecoveryConfig) {
     private var recoveriesUsed = 0
     private var verifying = false
     private var verifyTurns = 0
+    private var nudgesUsed = 0
+    private var lastSig = ""
+    private var repeats = 0
 
     val recoveriesSoFar: Int get() = recoveriesUsed
 
@@ -131,6 +167,25 @@ class RecoveryPlanner(private val cfg: RecoveryConfig) {
         // COMPLETED
         val status = StatusProtocol.parse(r.lastText)
         if (verifying) return afterVerification(status, r)
+
+        // No STATUS line means the model just stopped talking, not that the job is done: ask it to continue or confirm.
+        if (status.kind == StatusKind.MISSING) {
+            val sig = r.lastText.orEmpty().trim().lowercase().take(200)
+            repeats = if (sig.isNotEmpty() && sig == lastSig) repeats + 1 else 0
+            lastSig = sig
+            if (repeats >= 2) {
+                return Decision.Finish(RunState.NEEDS_HUMAN, r.lastText, "It kept giving the same answer without finishing; it needs you.")
+            }
+            if (nudgesUsed < cfg.nudges) {
+                nudgesUsed++
+                return Decision.Continue(
+                    prompt = Continuation.CONTINUE_PROMPT + " " + StatusProtocol.INSTRUCTION,
+                    delayMs = 0,
+                    note = "no STATUS line; asked it to continue or confirm (nudge $nudgesUsed of ${cfg.nudges})",
+                )
+            }
+            return Decision.Finish(RunState.FAILED, r.lastText, "It never confirmed it was finished after ${cfg.nudges} reminders.")
+        }
 
         return when (status.kind) {
             StatusKind.NEEDS_HUMAN ->

@@ -175,7 +175,7 @@ class RunExecutor(
                             error = "Stopped by you."
                             break
                         }
-                        repo.event(run.id, "info", "turn $turnNumber ended: ${report.end}${report.failureCode?.let { " ($it)" } ?: ""}")
+                        repo.event(run.id, "info", "turn $turnNumber ended: ${report.end}${report.failureCode?.let { " ($it)" } ?: ""}; last words: \"${report.lastText.orEmpty().replace('\n', ' ').takeLast(90)}\"")
                         when (val decision = planner.onTurnEnded(report)) {
                             is Decision.Finish -> {
                                 finalState = decision.state

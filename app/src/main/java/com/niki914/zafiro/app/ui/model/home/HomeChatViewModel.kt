@@ -10,7 +10,12 @@ import com.niki914.zafiro.api.Approver
 import com.niki914.zafiro.api.TurnStart
 import com.niki914.zafiro.api.model.ApprovalDecision
 import com.niki914.zafiro.api.model.ApprovalRequest
+import com.niki914.zafiro.api.model.AgentState
 import com.niki914.zafiro.api.model.Conversation
+import com.niki914.zafiro.api.model.Draft
+import com.niki914.zafiro.api.model.TurnBlock
+import com.niki914.zafiro.api.model.TurnOutcome
+import com.tricreta.zafiro.autonomy.core.Continuation
 import com.niki914.zafiro.api.model.DraftImage
 import com.niki914.zafiro.api.model.FileRef
 import com.niki914.zafiro.api.model.isRunning
@@ -422,6 +427,40 @@ class HomeChatViewModel internal constructor(
         }
     }
 
+    /**
+     * A model that ends its turn on an intention ("Open the profile tab.") has not finished a tool-driven job. When a turn that used
+     * tools completes with unfinished-looking text, send one "continue" turn in the same conversation, up to [MAX_AUTO_CONTINUES]
+     * in a row. A user stop, a failure, a question to the user or a STATUS line ends it; a new message from the user resets the count.
+     */
+    private suspend fun keepGoing(agent: Agent) {
+        var wasRunning = false
+        var autoCount = 0
+        var autoStarted = false
+        agent.status.collect { st ->
+            if (st.isRunning) {
+                if (!wasRunning) {
+                    if (!autoStarted) autoCount = 0
+                    autoStarted = false
+                }
+                wasRunning = true
+                return@collect
+            }
+            if (!wasRunning) return@collect
+            wasRunning = false
+            val idle = st as? AgentState.Idle ?: return@collect
+            if (idle.lastOutcome != TurnOutcome.Completed) return@collect
+            val last = agent.conversation.value.turns.lastOrNull() ?: return@collect
+            val usedTools = last.blocks.any { it is TurnBlock.Tool }
+            val text = last.blocks.filterIsInstance<TurnBlock.Text>().lastOrNull()?.text
+            if (!Continuation.chatShouldContinue(text, usedTools, autoCount, MAX_AUTO_CONTINUES)) return@collect
+            autoCount++
+            autoStarted = true
+            Logger.i(LOG_TAG, "keep-going: continuing ($autoCount of $MAX_AUTO_CONTINUES), last text: ${text.orEmpty().takeLast(80)}")
+            agent.updateDraft { Draft(text = Continuation.CONTINUE_PROMPT) }
+            if (agent.stream() != TurnStart.Started) autoStarted = false
+        }
+    }
+
     private fun bindAgent(targetAgent: Agent) {
         agentObserveJob?.cancel()
         agentObserveJob = viewModelScope.launch {
@@ -430,6 +469,7 @@ class HomeChatViewModel internal constructor(
                     updateState { copy(isGenerating = status.isRunning) }
                 }
             }
+            launch { keepGoing(targetAgent) }
             launch {
                 targetAgent.conversation.collectLatest { conversation ->
                     if (!currentState.isLoadingConversation) {
@@ -1160,6 +1200,7 @@ class HomeChatViewModel internal constructor(
     companion object {
         private const val LOG_TAG = "niki914_zafiro_HomeChatState"
         private const val DRAFT_SAVE_DEBOUNCE_MS = 350L
+        private const val MAX_AUTO_CONTINUES = 15
     }
 }
 

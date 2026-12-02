@@ -40,9 +40,46 @@ class RecoveryTest {
     }
 
     @Test
-    fun `missing status line is still success so chatty models keep working`() {
-        val f = assertIs<Decision.Finish>(RecoveryPlanner(RecoveryConfig()).onTurnEnded(done("Done it.")))
+    fun `a reply without a status line is nudged to continue instead of counted as success`() {
+        val p = RecoveryPlanner(RecoveryConfig())
+        val c = assertIs<Decision.Continue>(p.onTurnEnded(TurnReport(TurnEnd.COMPLETED, lastText = "Open the profile tab.")))
+        assertTrue(c.prompt.contains("Continue the task now"))
+        assertEquals(0, c.delayMs)
+        val f = assertIs<Decision.Finish>(p.onTurnEnded(TurnReport(TurnEnd.COMPLETED, lastText = "Posted it, link below.\nSTATUS: DONE")))
         assertEquals(RunState.SUCCEEDED, f.state)
+    }
+
+    @Test
+    fun `the same unfinished answer three times needs a human`() {
+        val p = RecoveryPlanner(RecoveryConfig())
+        val r = TurnReport(TurnEnd.COMPLETED, lastText = "Open the profile tab.")
+        assertIs<Decision.Continue>(p.onTurnEnded(r))
+        assertIs<Decision.Continue>(p.onTurnEnded(r))
+        val f = assertIs<Decision.Finish>(p.onTurnEnded(r))
+        assertEquals(RunState.NEEDS_HUMAN, f.state)
+    }
+
+    @Test
+    fun `running out of nudges fails honestly`() {
+        val p = RecoveryPlanner(RecoveryConfig(nudges = 2))
+        assertIs<Decision.Continue>(p.onTurnEnded(TurnReport(TurnEnd.COMPLETED, lastText = "a")))
+        assertIs<Decision.Continue>(p.onTurnEnded(TurnReport(TurnEnd.COMPLETED, lastText = "b")))
+        val f = assertIs<Decision.Finish>(p.onTurnEnded(TurnReport(TurnEnd.COMPLETED, lastText = "c")))
+        assertEquals(RunState.FAILED, f.state)
+    }
+
+    @Test
+    fun `unfinished text heuristics and the chat rule`() {
+        assertTrue(Continuation.looksUnfinished(""))
+        assertTrue(Continuation.looksUnfinished("Open the Me (profile) tab."))
+        assertTrue(Continuation.looksUnfinished("Logged in. Open the profile tab."))
+        assertTrue(Continuation.looksUnfinished("Next I will check the email:"))
+        assertTrue(!Continuation.looksUnfinished("Which account should I use?"))
+        assertTrue(!Continuation.looksUnfinished("I posted the video to TikTok and replied to 3 comments. Everything is done."))
+        assertTrue(Continuation.chatShouldContinue("Back arrow, then Me tab.", usedTools = true, autoCount = 0))
+        assertTrue(!Continuation.chatShouldContinue("Back arrow, then Me tab.", usedTools = false, autoCount = 0))
+        assertTrue(!Continuation.chatShouldContinue("Back arrow, then Me tab.", usedTools = true, autoCount = 15))
+        assertTrue(!Continuation.chatShouldContinue("Done.\nSTATUS: DONE", usedTools = true, autoCount = 0))
     }
 
     @Test
